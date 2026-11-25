@@ -67,6 +67,7 @@ add_library(x4native_x4mcp SHARED
     src/main.cpp
     src/mcp_server.cpp
     src/game_commands.cpp
+    src/game_files.cpp
     src/config.cpp
 )
 
@@ -78,6 +79,9 @@ target_include_directories(x4native_x4mcp PRIVATE
 target_link_libraries(x4native_x4mcp PRIVATE
     httplib::httplib
     nlohmann_json::nlohmann_json
+    # game_files.cpp: Documents folder lookup (SHGetKnownFolderPath + CoTaskMemFree)
+    shell32
+    ole32
 )
 
 target_compile_definitions(x4native_x4mcp PRIVATE NOMINMAX)
@@ -119,4 +123,13 @@ if(X4_GAME_DIR)
     add_dependencies(deploy x4native_x4mcp)
 else()
     message(STATUS "Deploy target unavailable (X4_GAME_DIR not set)")
+endif()
+
+# ---------------------------------------------------------------------------
+# Test harness (off by default; not part of the extension)
+#   cmake -B <dir> -DX4MCP_BUILD_TESTS=ON && cmake --build <dir> --target x4mcp_harness
+# ---------------------------------------------------------------------------
+option(X4MCP_BUILD_TESTS "Build the standalone test harness in tests/" OFF)
+if(X4MCP_BUILD_TESTS)
+    add_subdirectory(tests)
 endif()

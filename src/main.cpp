@@ -4,149 +4,140 @@
 //
 // Loads an MCP (Model Context Protocol) server inside the X4 game process.
 // External tools (Claude Code, etc.) can connect and control the game:
-//   - Load savegames
-//   - Check if game is started
+//   - Load, save and start games, and wait until a game is ready
+//   - Report the game state, read logs
 //   - Shut down the game
-//   - Execute chat/debug commands
+//   - Execute chat/debug commands, raise events for other extensions
+//
+// The game unloads and reloads this DLL on every game load, new game and
+// /reloadui (X4N_SHUTDOWN, then X4N_EXTENSION in a fresh DLL instance), so
+// the server stops and starts each time. State that must outlive that is
+// kept in the X4Native stash (see GameCommandQueue).
 // ---------------------------------------------------------------------------
 #include <x4native.h>
 
-#include "mcp_server.h"
-#include "game_commands.h"
 #include "config.h"
+#include "game_commands.h"
+#include "game_files.h"
+#include "mcp_server.h"
 
-#include <memory>
+#include <exception>
 #include <string>
 
-static x4mcp::GameCommandQueue g_commands;
-static std::unique_ptr<x4mcp::McpServer> g_server;
-static x4mcp::Config g_config;
-static std::string g_extension_path;
-static bool g_game_started = false;
+// Created in X4N_EXTENSION and destroyed only in X4N_SHUTDOWN. When the game
+// exits, X4Native does not call X4N_SHUTDOWN, and the process has already
+// killed the server's threads before this DLL's static objects are
+// destroyed. Plain pointers make sure nothing then waits for those threads:
+// the objects are simply left behind with the process.
+static x4mcp::GameCommandQueue* g_commands = nullptr;
+static x4mcp::McpServer* g_server = nullptr;
 
-static constexpr const char* STASH_GAME_STARTED = "game_started";
+// ---------------------------------------------------------------------------
+// Event handlers (all on the UI thread)
+// ---------------------------------------------------------------------------
 
-static void persist_game_started(bool loaded) {
-    g_game_started = loaded;
-    x4n::stash::set(STASH_GAME_STARTED, uint8_t(loaded ? 1 : 0));
-}
-
-static bool restore_game_started() {
-    uint8_t v = 0;
-    if (x4n::stash::get(STASH_GAME_STARTED, &v) && v) {
-        g_game_started = true;
-        return true;
+// X4Native drops a subscriber whose callback throws, and every tool would
+// then time out until the next reload. So nothing may escape a handler.
+template <class F>
+static void guarded(const char* what, F&& f) {
+    static bool logged = false;
+    try {
+        if (g_commands) f();
+    } catch (const std::exception& e) {
+        if (!logged) x4n::log::error("{} failed: {} (further failures are not logged)", what, e.what());
+        logged = true;
+    } catch (...) {
+        if (!logged) x4n::log::error("{} failed (further failures are not logged)", what);
+        logged = true;
     }
-    return false;
 }
 
-// ---------------------------------------------------------------------------
-// Lua result event bridges
-// When Lua executes a game command, it reports results back via events.
-// We forward these to the command queue to unblock the waiting HTTP thread.
-// ---------------------------------------------------------------------------
-static void on_lua_result(const char* event_name) {
-    // event_name is the raw string param from the Lua event
-    // The C++ event name is what we subscribed to (e.g. "x4mcp_load_game_result")
-    // But we need the Lua event name for matching. We register the bridge
-    // so Lua event "x4mcp.load_game_result" -> C++ event "x4mcp_load_game_result".
-    // The param contains the result string.
+// Lua answered a request: "<request id>|<result>".
+static void on_lua_result(const char* param) {
+    guarded("x4mcp.result", [&] { g_commands->on_lua_result(param); });
 }
 
-// Generic result handler factory
-static void on_load_game_result(const char* param) {
-    g_commands.on_lua_result("x4mcp.load_game_result", param ? param : "");
+// Lua is about to call LoadGame/NewGame ("1"), or that call failed ("0").
+static void on_lua_loading(const char* param) {
+    guarded("x4mcp.loading", [&] { g_commands->on_loading(param && param[0] == '1'); });
 }
-
-static void on_quit_game_result(const char* param) {
-    g_commands.on_lua_result("x4mcp.quit_game_result", param ? param : "");
-}
-
-static void on_chat_command_result(const char* param) {
-    g_commands.on_lua_result("x4mcp.chat_command_result", param ? param : "");
-}
-
-static void on_list_saves_result(const char* param) {
-    g_commands.on_lua_result("x4mcp.list_saves_result", param ? param : "");
-}
-
-// ---------------------------------------------------------------------------
-// Frame update — process queued commands on the UI thread
-// ---------------------------------------------------------------------------
-static int g_frame_counter = 0;
 
 static void on_frame_update() {
-    // Check game state every ~60 frames
-    if (g_game_started && ++g_frame_counter >= 60) {
-        g_frame_counter = 0;
-        auto* game = x4n::game();
-        if (!game || !game->GetPlayerID || game->GetPlayerID() == 0) {
-            persist_game_started(false);
-            g_commands.set_game_started(false);
-            x4n::log::info("Player left game — game_started reset");
-        }
-    }
-    g_commands.process_pending();
+    guarded("on_frame_update", [] {
+        g_commands->on_frame();
+        g_commands->process_pending();
+    });
 }
 
-// ---------------------------------------------------------------------------
-// Universe ready — world fully constructed (all stations built, both new game and save load)
-// ---------------------------------------------------------------------------
-static void on_game_started() {
-    if (g_game_started) return;
-    persist_game_started(true);
-    g_commands.set_game_started(true);
-    x4n::log::info("Game started — MCP server already running");
+static void on_game_loaded() {
+    guarded("on_game_loaded", [] { g_commands->on_game_loaded(); });
+}
+
+static void on_universe_ready() {
+    guarded("on_universe_ready", [] { g_commands->on_universe_ready(); });
 }
 
 // ---------------------------------------------------------------------------
 // Extension entry point
 // ---------------------------------------------------------------------------
 X4N_EXTENSION {
-    x4n::log::info("X4MCP extension loaded (v0.1.0)");
+    try {
+        x4n::log::info("X4MCP extension loaded (v{})", x4mcp::kX4mcpVersion);
 
-    // Load config from x4mcp_config.json next to the DLL
-    g_extension_path = x4n::path();
-    g_config = x4mcp::Config::load(g_extension_path.c_str());
+        // Config from x4mcp_config.json next to the DLL
+        auto config = x4mcp::Config::load(x4n::path());
 
-    // Restore game_started flag from stash (survives /reloadui).
-    // Stash remembers the event fired, but we may have returned to the main
-    // menu since then. Validate with GetPlayerID before trusting it.
-    if (restore_game_started()) {
+        // Profile folder for read_log and the save-slot check. If the game
+        // cannot tell yet, the queue asks again every few frames.
         auto* game = x4n::game();
-        if (game && game->GetPlayerID && game->GetPlayerID() != 0) {
-            g_commands.set_game_started(true);
-        } else {
-            // Stash was stale — player left the game
-            persist_game_started(false);
+        if (game && game->GetSaveFolderPath) x4mcp::set_save_folder(game->GetSaveFolderPath());
+
+        g_commands = new x4mcp::GameCommandQueue();
+        const char* x4native_version = x4n::version();
+        const char* game_version = x4n::game_version();
+        g_commands->set_versions(x4native_version ? x4native_version : "",
+                                 game_version ? game_version : "");
+
+        // Game state of the previous DLL instance (survives the reload in the stash)
+        g_commands->restore_state();
+
+        // Lua -> C++ bridges, then the subscriptions that use them
+        x4n::bridge_lua_event("x4mcp.result",  "x4mcp_result");
+        x4n::bridge_lua_event("x4mcp.loading", "x4mcp_loading");
+        x4n::on("x4mcp_result",  on_lua_result);
+        x4n::on("x4mcp_loading", on_lua_loading);
+
+        // Lifecycle events
+        x4n::on("on_game_loaded",    on_game_loaded);
+        x4n::on("on_universe_ready", on_universe_ready);
+        x4n::on("on_frame_update",   on_frame_update);
+
+        // Start the MCP server so clients can connect at the main menu
+        g_server = new x4mcp::McpServer(*g_commands, std::move(config));
+        if (!g_server->start()) {
+            delete g_server;
+            g_server = nullptr;
         }
+    } catch (const std::exception& e) {
+        x4n::log::error("X4MCP failed to start: {}", e.what());
     }
-
-    // Start MCP server immediately so clients can connect at the main menu
-    g_server = std::make_unique<x4mcp::McpServer>(g_commands, g_config.port, g_config.bind_address);
-    g_server->start();
-
-    // Register Lua event bridges (Lua event -> C++ event)
-    x4n::bridge_lua_event("x4mcp.load_game_result",    "x4mcp_load_game_result");
-    x4n::bridge_lua_event("x4mcp.quit_game_result",    "x4mcp_quit_game_result");
-    x4n::bridge_lua_event("x4mcp.chat_command_result",  "x4mcp_chat_command_result");
-    x4n::bridge_lua_event("x4mcp.list_saves_result",    "x4mcp_list_saves_result");
-
-    // Subscribe to the bridged C++ events
-    x4n::on("x4mcp_load_game_result",    on_load_game_result);
-    x4n::on("x4mcp_quit_game_result",    on_quit_game_result);
-    x4n::on("x4mcp_chat_command_result",  on_chat_command_result);
-    x4n::on("x4mcp_list_saves_result",    on_list_saves_result);
-
-    // Lifecycle events
-    x4n::on("on_universe_ready", on_game_started);
-    x4n::on("on_frame_update", on_frame_update);
 }
 
 X4N_SHUTDOWN {
     x4n::log::info("X4MCP shutting down");
-    if (g_server) {
-        g_server->stop();
-        g_server.reset();
+    try {
+        // Answer every request still waiting for this (UI) thread first:
+        // stop() joins the HTTP threads, which would otherwise wait for an
+        // answer that can no longer come.
+        if (g_commands) g_commands->shutdown(x4mcp::kReloadingError);
+        if (g_server) {
+            g_server->stop();
+            delete g_server;
+            g_server = nullptr;
+        }
+        delete g_commands;
+        g_commands = nullptr;
+    } catch (const std::exception& e) {
+        x4n::log::error("X4MCP shutdown failed: {}", e.what());
     }
 }

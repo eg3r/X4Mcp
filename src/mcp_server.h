@@ -2,40 +2,68 @@
 // ---------------------------------------------------------------------------
 // mcp_server.h — MCP (Model Context Protocol) server over HTTP
 //
-// Implements MCP JSON-RPC 2.0 over Streamable HTTP transport:
-//   POST /mcp  — JSON-RPC requests (initialize, tools/list, tools/call)
+// Implements MCP JSON-RPC 2.0 over the Streamable HTTP transport, without
+// server-sent events and without sessions:
+//   POST /mcp        — JSON-RPC requests (initialize, ping, tools/list,
+//                      tools/call) answered with a JSON body; notifications
+//                      and responses get 202 with no body
+//   GET, DELETE /mcp — 405 (no event stream, no sessions to end)
+//   GET /health      — liveness check
+//
+// Security: a request with an Origin header that is not in allowed_origins
+// is refused (403). When bound to a loopback address, the Host header must
+// name loopback or localhost with the server's port (403; stops DNS
+// rebinding). POST /mcp needs Content-Type: application/json (415) and, when
+// auth_token is set, "Authorization: Bearer <token>" (401). A non-loopback
+// bind address is refused unless auth_token is set.
 //
 // Runs on a background thread. Game operations are delegated to
-// GameCommandQueue which executes them on the UI thread.
+// GameCommandQueue, which executes them on the UI thread.
 // ---------------------------------------------------------------------------
+#include "config.h"
 #include "game_commands.h"
 
-#include <string>
-#include <thread>
 #include <atomic>
 #include <memory>
+#include <string>
+#include <thread>
 
 namespace x4mcp {
 
+inline constexpr const char* kX4mcpVersion = "0.1.0";
+
+// Result of every request still waiting when the extension shuts down.
+inline constexpr const char* kReloadingError =
+    "error:game is reloading — the game re-created its UI (load, new game, /reloadui or exit), "
+    "which restarts this MCP server; reconnect and retry";
+
 class McpServer {
 public:
-    explicit McpServer(GameCommandQueue& commands, uint16_t port = 7779,
-                       const std::string& bind_address = "0.0.0.0");
+    McpServer(GameCommandQueue& commands, Config config);
     ~McpServer();
 
+    // Check the configuration and start the server thread, which binds the
+    // port (retrying a few times) and serves. Returns false, and logs why,
+    // when the configuration is refused.
     bool start();
+
+    // Stop serving and join all server threads; connections of slow or
+    // stalled clients are ended. Call GameCommandQueue::shutdown() first, so
+    // no request still waits for the UI thread that calls this. Takes a few
+    // milliseconds normally and at most a few seconds.
     void stop();
 
 private:
-    GameCommandQueue& commands_;
-    uint16_t port_;
-    std::string bind_address_;
-    std::thread server_thread_;
-    std::atomic<bool> running_{false};
-
-    // Forward declaration — impl in .cpp to avoid httplib in header
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+
+    void run();
+
+    GameCommandQueue& commands_;
+    Config config_;
+    bool loopback_ = false;
+    std::thread server_thread_;
+    std::atomic<bool> stop_requested_{false};
+    std::unique_ptr<Impl> impl_;   // httplib lives in the .cpp only
 };
 
 } // namespace x4mcp
