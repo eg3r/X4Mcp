@@ -22,8 +22,14 @@ jobs:
           $ver = "${{ github.ref_name }}" -replace '^v', ''
           echo "version=$ver" >> $env:GITHUB_OUTPUT
 
+      # The tag (without "v") becomes the version the server reports. It goes
+      # through the environment, not into the command text, and CMake checks
+      # its characters.
       - name: Configure
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        shell: pwsh
+        env:
+          X4MCP_VERSION: ${{ steps.version.outputs.version }}
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64 "-DX4MCP_VERSION=$env:X4MCP_VERSION"
 
       - name: Build (RelWithDebInfo)
         run: cmake --build build --config RelWithDebInfo

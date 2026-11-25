@@ -131,6 +131,8 @@ cmake --build build --config Release --target deploy
 
 The deploy target auto-detects your X4 installation from the Steam registry. Pass `-DX4_GAME_DIR=<path>` if auto-detection fails.
 
+The version the server reports is the release tag without its `v`. A local build takes it from `git describe` when CMake configures (`1.0.6-3-g1a2b3c4` is 3 commits after `v1.0.6`); pass `-DX4MCP_VERSION=<version>` to set it yourself.
+
 ### Tests
 
 The server can be tested without the game. `tests/harness.cpp` runs it in a console program with a fake X4Native and checks it over real HTTP; `tests/dll_test.cpp` loads the built DLL behind a fake X4Native and checks its start, reload and that the process can exit while the server runs; `tests/run_lua_tests.py` compiles `extension/ui/x4mcp.lua` with the game's LuaJIT and runs it against stubs of the game's Lua API.

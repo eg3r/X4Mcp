@@ -1,5 +1,38 @@
 cmake_minimum_required(VERSION 3.20)
-project(x4mcp VERSION 0.1.0)
+project(x4mcp)
+
+# ---------------------------------------------------------------------------
+# Version the server reports (serverInfo, get_state, log): the release tag
+# without its "v". The release workflow passes the tag as -DX4MCP_VERSION. A
+# local build asks git when it is configured: "1.0.6-3-g1a2b3c4" is 3 commits
+# after v1.0.6 (configure again to refresh it). A source tree without git
+# history reports "dev".
+# ---------------------------------------------------------------------------
+set(X4MCP_VERSION "" CACHE STRING "Version the server reports (default: from the git tag)")
+set(X4MCP_VERSION_RESOLVED "${X4MCP_VERSION}")
+if(NOT X4MCP_VERSION_RESOLVED)
+    find_package(Git QUIET)
+    if(Git_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" describe --tags --match "v[0-9]*"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            OUTPUT_VARIABLE _x4mcp_describe
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE _x4mcp_describe_rc)
+        if(_x4mcp_describe_rc EQUAL 0 AND _x4mcp_describe)
+            string(REGEX REPLACE "^v" "" X4MCP_VERSION_RESOLVED "${_x4mcp_describe}")
+        endif()
+    endif()
+endif()
+if(NOT X4MCP_VERSION_RESOLVED)
+    set(X4MCP_VERSION_RESOLVED "dev")
+endif()
+# The value ends up inside a C string literal.
+if(NOT X4MCP_VERSION_RESOLVED MATCHES "^[0-9A-Za-z._+-]+$")
+    message(FATAL_ERROR "X4MCP_VERSION '${X4MCP_VERSION_RESOLVED}' may only contain letters, digits, '.', '_', '+' and '-'")
+endif()
+message(STATUS "X4MCP version: ${X4MCP_VERSION_RESOLVED}")
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -84,7 +117,10 @@ target_link_libraries(x4native_x4mcp PRIVATE
     ole32
 )
 
-target_compile_definitions(x4native_x4mcp PRIVATE NOMINMAX)
+target_compile_definitions(x4native_x4mcp PRIVATE
+    NOMINMAX
+    X4MCP_VERSION="${X4MCP_VERSION_RESOLVED}"
+)
 
 set_target_properties(x4native_x4mcp PROPERTIES
     PREFIX ""

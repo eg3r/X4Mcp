@@ -30,7 +30,13 @@
 
 namespace x4mcp {
 
-inline constexpr const char* kX4mcpVersion = "0.1.0";
+// The release tag without its "v", e.g. "1.0.7", or "1.0.6-3-g1a2b3c4" for a
+// build 3 commits after v1.0.6. CMake defines X4MCP_VERSION (see the top of
+// CMakeLists.txt); "dev" is what a build outside CMake reports.
+#ifndef X4MCP_VERSION
+#define X4MCP_VERSION "dev"
+#endif
+inline constexpr const char* kX4mcpVersion = X4MCP_VERSION;
 
 // Result of every request still waiting when the extension shuts down.
 inline constexpr const char* kReloadingError =

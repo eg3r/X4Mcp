@@ -27,7 +27,10 @@ target_link_libraries(x4mcp_harness PRIVATE
     psapi
 )
 
-target_compile_definitions(x4mcp_harness PRIVATE NOMINMAX)
+target_compile_definitions(x4mcp_harness PRIVATE
+    NOMINMAX
+    X4MCP_VERSION="${X4MCP_VERSION_RESOLVED}"
+)
 
 add_executable(x4mcp_dlltest dll_test.cpp)
 
